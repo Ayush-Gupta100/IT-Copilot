@@ -1,0 +1,78 @@
+# IT-Copilot backend stack. The AI engine is a separate internal service:
+# set AI_SERVICE_URL to its address (e.g. http://ai-engine:8001 on a shared
+# docker network). It is intentionally NOT defined/exposed here.
+x-backend-env: &backend-env
+  FLASK_ENV: production
+  SECRET_KEY: ${SECRET_KEY:?set SECRET_KEY}
+  JWT_SECRET_KEY: ${JWT_SECRET_KEY:?set JWT_SECRET_KEY}
+  DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-itcopilot}:${POSTGRES_PASSWORD:-itcopilot}@postgres:5432/${POSTGRES_DB:-itcopilot}
+  REDIS_URL: redis://redis:6379/0
+  CELERY_BROKER_URL: redis://redis:6379/0
+  CELERY_RESULT_BACKEND: redis://redis:6379/1
+  AI_SERVICE_URL: ${AI_SERVICE_URL:-http://ai-engine:8001}
+  AI_SERVICE_API_KEY: ${AI_SERVICE_API_KEY:-}
+  UPLOAD_FOLDER: /data/uploads
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-itcopilot}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-itcopilot}
+      POSTGRES_DB: ${POSTGRES_DB:-itcopilot}
+    volumes: ["pgdata:/var/lib/postgresql/data"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-itcopilot}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  backend:
+    build: .
+    environment:
+      FLASK_ENV: production
+      SECRET_KEY: ${SECRET_KEY:?set SECRET_KEY}
+      JWT_SECRET_KEY: ${JWT_SECRET_KEY:?set JWT_SECRET_KEY}
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-itcopilot}:${POSTGRES_PASSWORD:-itcopilot}@postgres:5432/${POSTGRES_DB:-itcopilot}
+      REDIS_URL: redis://redis:6379/0
+      CELERY_BROKER_URL: redis://redis:6379/0
+      CELERY_RESULT_BACKEND: redis://redis:6379/1
+      AI_SERVICE_URL: ${AI_SERVICE_URL:-http://ai-engine:8001}
+      AI_SERVICE_API_KEY: ${AI_SERVICE_API_KEY:-}
+      CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:5173}
+      UPLOAD_FOLDER: /data/uploads
+      WEB_CONCURRENCY: ${WEB_CONCURRENCY:-4}
+    volumes: ["uploads:/data/uploads"]
+    ports: ["5000:5000"]
+    depends_on:
+      postgres: {condition: service_healthy}
+      redis: {condition: service_healthy}
+
+  celery-worker:
+    build: .
+    command: ["celery", "-A", "wsgi:celery", "worker", "--loglevel=INFO", "--concurrency=2"]
+    environment: *backend-env
+    volumes: ["uploads:/data/uploads"]
+    depends_on:
+      postgres: {condition: service_healthy}
+      redis: {condition: service_healthy}
+
+  celery-beat:
+    build: .
+    command: ["celery", "-A", "wsgi:celery", "beat", "--loglevel=INFO"]
+    environment: *backend-env
+    depends_on:
+      postgres: {condition: service_healthy}
+      redis: {condition: service_healthy}
+
+volumes:
+  pgdata:
+  uploads:

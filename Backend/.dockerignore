@@ -1,0 +1,13 @@
+venv/
+__pycache__/
+*.pyc
+.git/
+.env
+uploads/
+uploads-test/
+.pytest_cache/
+.coverage
+*.md
+tests/
+Dockerfile
+docker-compose.yml

@@ -1,0 +1,19 @@
+# IT-Copilot Backend — production dependencies (Python 3.12+)
+Flask>=3.1,<4.0
+Flask-SQLAlchemy>=3.1,<4.0
+SQLAlchemy>=2.0,<2.1
+Flask-Migrate>=4.1,<5.0
+alembic>=1.13
+psycopg[binary]>=3.2
+Flask-JWT-Extended>=4.7,<5.0
+argon2-cffi>=23.2
+Flask-CORS>=5.0,<6.0
+Flask-Limiter>=3.8,<4.0
+pydantic>=2.7,<3.0
+httpx>=0.27,<1.0
+tenacity>=9.0,<10.0
+celery[redis]>=5.4,<6.0
+redis>=5.0,<7.0
+gunicorn>=22.0
+python-dotenv>=1.0
+flask-swagger-ui>=4.0,<5.0
