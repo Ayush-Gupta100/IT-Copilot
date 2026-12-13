@@ -18,6 +18,20 @@ from rank_bm25 import BM25Okapi
 from app.config import Settings
 from app.embeddings import get_embedding
 
+try:
+    from langsmith import traceable
+except Exception:
+
+    def traceable(_fn=None, *dargs, **dkwargs):
+        if _fn is not None and callable(_fn):
+            return _fn
+
+        def decorator(fn):
+            return fn
+
+        return decorator
+
+
 logger = logging.getLogger(__name__)
 _WS = re.compile(r"\s+")
 _TOKEN = re.compile(r"[a-z0-9]+")
@@ -208,6 +222,7 @@ class KnowledgeBase:
             return False
         return True
 
+    @traceable(run_type="retriever", name="kb_retrieve")
     def retrieve(self, query: str, authorized_scopes: list[str], role: str = "EMPLOYEE",
                  department: str | None = None, top_n: int | None = None) -> list[dict]:
         """Hybrid vector+BM25 retrieval with RRF fusion. Permission filter is

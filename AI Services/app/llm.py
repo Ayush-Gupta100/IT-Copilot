@@ -12,6 +12,20 @@ import httpx
 
 from app.config import Settings
 
+try:
+    from langsmith import traceable
+except Exception:
+
+    def traceable(_fn=None, *dargs, **dkwargs):
+        if _fn is not None and callable(_fn):
+            return _fn
+
+        def decorator(fn):
+            return fn
+
+        return decorator
+
+
 logger = logging.getLogger(__name__)
 
 
@@ -34,6 +48,7 @@ class LLMClient:
             out.append(s.llm_fallback_provider)
         return out
 
+    @traceable(run_type="llm", name="llm_complete")
     def complete(self, messages: list[dict], temperature: float = 0.2) -> str | None:
         # Hard total budget across providers: free-tier endpoints often queue
         # for minutes, and per-read timeouts don't bound a slow-dribbling
