@@ -1,5 +1,6 @@
 """Knowledge layer: ingestion (PDF/DOCX/TXT/MD) -> LlamaIndex chunking ->
-ChromaDB vector index + BM25 -> RRF fusion -> permission filter -> citations.
+vector index (Chroma local disk by default, or pgvector in Postgres when
+VECTOR_STORE=postgres) + BM25 -> RRF fusion -> permission filter -> citations.
 
 Security invariant: the caller (Flask backend) supplies the trusted
 `authorized_document_scopes`; chunks outside them never enter results/context.
@@ -68,22 +69,33 @@ def _extract(filename: str, data: bytes) -> list[tuple[str, dict]]:
 
 
 class KnowledgeBase:
-    def __init__(self, settings: Settings):
-        import chromadb
-        from llama_index.core import StorageContext, VectorStoreIndex
-        from llama_index.vector_stores.chroma import ChromaVectorStore
+    _PG_TABLE = "it_copilot_chunks"
 
+    def __init__(self, settings: Settings):
         self.settings = settings
         self.lock = threading.Lock()
         self.embed_model = get_embedding(settings)
-        os.makedirs(settings.chroma_dir, exist_ok=True)
-        self._chroma = chromadb.PersistentClient(path=settings.chroma_dir)
-        self._collection = self._chroma.get_or_create_collection(
-            "itcopilot_docs", metadata={"hnsw:space": "cosine"})
-        self._store = ChromaVectorStore(chroma_collection=self._collection)
-        ctx = StorageContext.from_defaults(vector_store=self._store)
-        self._index = VectorStoreIndex.from_vector_store(self._store, storage_context=ctx,
-                                                         embed_model=self.embed_model)
+        # Opt-in Postgres/pgvector storage; default (unset) keeps Chroma.
+        self._pg_dsn = (settings.vector_dsn or settings.checkpoint_dsn
+                        if settings.vector_store.lower() == "postgres" else "")
+        self._pg_ready = False
+        self._chroma = None
+        self._collection = None
+        self._store = None
+        self._index = None
+        if not self._pg_dsn:
+            import chromadb
+            from llama_index.core import StorageContext, VectorStoreIndex
+            from llama_index.vector_stores.chroma import ChromaVectorStore
+
+            os.makedirs(settings.chroma_dir, exist_ok=True)
+            self._chroma = chromadb.PersistentClient(path=settings.chroma_dir)
+            self._collection = self._chroma.get_or_create_collection(
+                "itcopilot_docs", metadata={"hnsw:space": "cosine"})
+            self._store = ChromaVectorStore(chroma_collection=self._collection)
+            ctx = StorageContext.from_defaults(vector_store=self._store)
+            self._index = VectorStoreIndex.from_vector_store(self._store, storage_context=ctx,
+                                                             embed_model=self.embed_model)
         self._status_path = os.path.join(os.path.dirname(settings.chroma_dir.rstrip("/")) or ".", "status.json")
         self._status: dict = {}
         if os.path.exists(self._status_path):
@@ -103,7 +115,88 @@ class KnowledgeBase:
         except OSError:
             logger.warning("could not persist ingestion status")
 
+    # -- Postgres/pgvector storage (only when VECTOR_STORE=postgres) ----------
+    def _pg_connect(self):
+        import psycopg  # already a prod dependency (LangGraph checkpointer)
+
+        return psycopg.connect(self._pg_dsn)
+
+    def _pg_ensure_table(self):
+        if self._pg_ready:
+            return
+        with self._pg_connect() as conn:
+            with conn.cursor() as cur:
+                try:
+                    cur.execute("CREATE EXTENSION IF NOT EXISTS vector")
+                except Exception:
+                    logger.warning("pgvector CREATE EXTENSION failed (continuing; may pre-exist)")
+                cur.execute(f"""CREATE TABLE IF NOT EXISTS {self._PG_TABLE} (
+                    chunk_id TEXT PRIMARY KEY,
+                    document_id TEXT NOT NULL,
+                    content TEXT NOT NULL,
+                    metadata JSONB NOT NULL DEFAULT '{{}}'::jsonb,
+                    embedding vector NOT NULL)""")
+            conn.commit()
+        self._pg_ready = True
+
+    def _pg_embed(self, texts: list[str]) -> list[list[float]]:
+        try:
+            return self.embed_model.get_text_embedding_batch(texts)
+        except Exception:
+            return [self.embed_model.get_text_embedding(t) for t in texts]
+
+    def _pg_insert_nodes(self, nodes):
+        self._pg_ensure_table()
+        vectors = self._pg_embed([n.get_content() for n in nodes])
+        rows = [(n.node_id, str(n.metadata.get("document_id", "")), n.get_content(),
+                 json.dumps(n.metadata), json.dumps(v)) for n, v in zip(nodes, vectors)]
+        with self._pg_connect() as conn:
+            with conn.cursor() as cur:
+                cur.executemany(
+                    f"INSERT INTO {self._PG_TABLE} (chunk_id, document_id, content, metadata, embedding) "
+                    "VALUES (%s, %s, %s, %s::jsonb, %s::vector) "
+                    "ON CONFLICT (chunk_id) DO UPDATE SET document_id=EXCLUDED.document_id, "
+                    "content=EXCLUDED.content, metadata=EXCLUDED.metadata, embedding=EXCLUDED.embedding",
+                    rows)
+            conn.commit()
+
+    def _pg_fetch_chunks(self) -> list[dict]:
+        self._pg_ensure_table()
+        with self._pg_connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute(f"SELECT chunk_id, content, metadata FROM {self._PG_TABLE}")
+                rows = cur.fetchall()
+        return [{"id": cid, "text": text or "", "metadata": meta or {}} for cid, text, meta in rows]
+
+    def _pg_delete(self, document_id: str):
+        self._pg_ensure_table()
+        with self._pg_connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute(f"DELETE FROM {self._PG_TABLE} WHERE document_id = %s", (document_id,))
+            conn.commit()
+
+    def _pg_vector_query(self, query: str, top_k: int) -> list[tuple]:
+        self._pg_ensure_table()
+        vec = json.dumps(self._pg_embed([query])[0])
+        with self._pg_connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    f"SELECT chunk_id, content, metadata, 1 - (embedding <=> %s::vector) AS score "
+                    f"FROM {self._PG_TABLE} ORDER BY embedding <=> %s::vector LIMIT %s",
+                    (vec, vec, top_k))
+                rows = cur.fetchall()
+        return [(cid, text, meta or {}, float(score or 0.0)) for cid, text, meta, score in rows]
+
     def _reload_bm25(self):
+        if self._pg_dsn:
+            try:
+                self._bm25_chunks = self._pg_fetch_chunks()
+            except Exception:
+                logger.exception("postgres chunk load failed; BM25 empty")
+                self._bm25_chunks = []
+            corpus = [_TOKEN.findall(c["text"].lower()) for c in self._bm25_chunks]
+            self._bm25 = BM25Okapi(corpus) if corpus and any(corpus) else None
+            return
         got = self._collection.get(include=["documents", "metadatas"]) if self._collection.count() else \
             {"documents": [], "metadatas": [], "ids": []}
 
@@ -175,7 +268,10 @@ class KnowledgeBase:
                     idx += 1
             self._delete_chunks(doc_id)  # re-indexing replaces old chunks (duplicate-safe)
             if nodes:
-                self._index.insert_nodes(nodes)
+                if self._pg_dsn:
+                    self._pg_insert_nodes(nodes)
+                else:
+                    self._index.insert_nodes(nodes)
             self._reload_bm25()
             status = {"document_id": doc_id, "status": "READY" if nodes else "FAILED",
                       "hash": digest, "chunks": len(nodes), "filename": filename}
@@ -185,6 +281,12 @@ class KnowledgeBase:
             return {"ai_document_id": doc_id, "status": status["status"], "chunks": len(nodes)}
 
     def _delete_chunks(self, document_id: str):
+        if self._pg_dsn:
+            try:
+                self._pg_delete(document_id)
+            except Exception:
+                logger.warning("postgres delete failed for document_id=%s", document_id)
+            return
         # Flat Chroma metadata is unreliable for document_id (see _reload_bm25),
         # so delete by the chunk ids we know belong to this document.
         ids = [c["id"] for c in self._bm25_chunks if c["metadata"].get("document_id") == document_id]
@@ -211,7 +313,9 @@ class KnowledgeBase:
                     "chunks": st.get("chunks", 0), "document_id": ai_document_id}
         # Indexed before status file existed (e.g. preloaded Chroma dir):
         if ai_document_id in self.all_document_ids():
-            return {"ai_document_id": ai_document_id, "status": "READY", "document_id": ai_document_id}
+            chunks = sum(1 for c in self._bm25_chunks if c["metadata"].get("document_id") == ai_document_id)
+            return {"ai_document_id": ai_document_id, "status": "READY", "chunks": chunks,
+                    "document_id": ai_document_id}
         return {"ai_document_id": ai_document_id, "status": "NOT_FOUND", "document_id": ai_document_id}
 
     # -- retrieval ------------------------------------------------------------
@@ -238,17 +342,20 @@ class KnowledgeBase:
                                                "metadata": metas[cid], "rrf": 0.0, "scores": {}})
                 entry["rrf"] += 1.0 / (60 + rank + 1)
 
-        # Vector (LlamaIndex -> Chroma), filtered server-side by scope set.
+        # Vector (Chroma by default, pgvector when VECTOR_STORE=postgres),
+        # then permission-filtered exactly like the BM25 branch below.
         try:
-            retriever = self._index.as_retriever(similarity_top_k=max(s.vector_top_k, top_n * 2))
-            hits = retriever.retrieve(query)
+            top_k = max(s.vector_top_k, top_n * 2)
+            if self._pg_dsn:
+                raw = self._pg_vector_query(query, top_k)
+            else:
+                retriever = self._index.as_retriever(similarity_top_k=top_k)
+                raw = [(h.node.node_id, h.node.get_content(), h.node.metadata or {},
+                        float(h.score or 0.0)) for h in retriever.retrieve(query)]
             texts, metas, ids, sc = {}, {}, [], {}
-            for h in hits:
-                meta = h.node.metadata or {}
+            for cid, text, meta, score in raw:
                 if self._permitted(meta, scopes, role):
-                    cid = h.node.node_id
-                    ids.append(cid); texts[cid] = h.node.get_content(); metas[cid] = meta
-                    sc[cid] = float(h.score or 0.0)
+                    ids.append(cid); texts[cid] = text; metas[cid] = meta; sc[cid] = score
             add(ids, texts, metas, sc)
             for cid in ids:
                 fused[cid]["scores"]["vector"] = sc[cid]

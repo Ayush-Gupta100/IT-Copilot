@@ -37,6 +37,10 @@ class Settings(BaseSettings):
     max_query_chars: int = 8000
 
     chroma_dir: str = "./data/chroma"
+    # Vector storage: "" (default) = Chroma on local disk (ephemeral on Render
+    # free plan). "postgres" = pgvector table in Postgres (survives restarts).
+    vector_store: str = ""                    # ""|chroma|postgres
+    vector_dsn: str = ""                      # pgvector DSN; falls back to checkpoint_dsn
     checkpoint_dsn: str = ""                  # Postgres checkpointer when set, else memory
     redis_url: str = ""                       # optional, not required to run
 
