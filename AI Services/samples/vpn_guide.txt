@@ -1,0 +1,3 @@
+VPN Troubleshooting Guide
+
+If your VPN connection fails, first check that you are connected to the internet and that multi-factor authentication is enabled on your account. A common VPN failure cause is an expired password; reset it and reconnect. If the VPN client shows error 809, disable IPv6 temporarily and retry. For office Wi-Fi, select the WPA2-Enterprise network called CorpNet and sign in with your domain credentials. Contact the IT helpdesk if the VPN still drops every few minutes.

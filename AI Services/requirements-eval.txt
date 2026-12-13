@@ -1,0 +1,4 @@
+# Optional Ragas evaluation (heavy deps; core service + tests run without it)
+-r requirements.txt
+ragas>=0.2
+datasets>=2.19

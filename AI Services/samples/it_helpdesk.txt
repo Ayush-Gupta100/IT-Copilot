@@ -1,0 +1,3 @@
+IT Helpdesk (synthetic)
+
+The IT helpdesk is available Monday to Friday, 8am to 6pm, via the helpdesk portal or by emailing helpdesk@example.com. For urgent outages affecting many users, open a ticket with priority CRITICAL. Standard ticket response is within one business day. Escalate to the duty manager if a ticket has no update for three business days.
